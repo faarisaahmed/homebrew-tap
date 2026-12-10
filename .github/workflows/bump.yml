@@ -1,0 +1,63 @@
+# Keeps Formula/beastfly.rb on the latest Beastfly release. Runs hourly; when
+# there's a new release it updates the formula, installs it with Homebrew on
+# a Mac to prove it works, and only then pushes.
+name: Bump
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+      stale: ${{ steps.latest.outputs.stale }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: latest
+        run: |
+          tag=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            https://api.github.com/repos/faarisaahmed/Beastfly/releases/latest \
+            | python3 -c "import json, sys; print(json.load(sys.stdin)['tag_name'])")
+          version="${tag#v}"
+          current=$(sed -n 's|.*/download/v\([^/]*\)/.*|\1|p' Formula/beastfly.rb)
+          echo "latest $version, formula $current"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$version" != "$current" ] || [ "${{ github.event_name }}" = "push" ]; then
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  bump:
+    needs: check
+    if: needs.check.outputs.stale == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Point the formula at the release
+        run: |
+          version="${{ needs.check.outputs.version }}"
+          url="https://github.com/faarisaahmed/Beastfly/releases/download/v$version/beastfly-$version.tar.gz"
+          sha=$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)
+          sed -i '' -e "s|^  url .*|  url \"$url\"|" -e "s|^  sha256 .*|  sha256 \"$sha\"|" Formula/beastfly.rb
+          git diff
+      - name: Install it with Homebrew and run its test
+        run: |
+          brew tap-new --no-git local/test >/dev/null
+          cp Formula/beastfly.rb "$(brew --repository)/Library/Taps/local/homebrew-test/Formula/"
+          brew install local/test/beastfly
+          brew test local/test/beastfly
+          beastfly --version
+      - name: Publish
+        run: |
+          if git diff --quiet; then echo "nothing to publish"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "beastfly ${{ needs.check.outputs.version }}"
+          git push
